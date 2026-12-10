@@ -320,6 +320,13 @@ html[data-theme=dark] .filters{background:var(--surface-1)}
 @media(max-width:1100px){.grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:950px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}#page-home .hero{padding:32px;min-height:0}#page-home .hero>div:first-child{max-width:100%}.side-tip{display:none}}
   .role{display:none!important}
+
+/* Per-page Exit navigation */
+.page-exit-bar{display:flex;justify-content:flex-end;align-items:center;margin:0 0 14px}
+.page-exit-btn{display:inline-flex;align-items:center;gap:7px;background:var(--surface-1);color:var(--ink-2);border:1px solid var(--line);border-radius:999px;padding:8px 15px;min-height:36px;font-size:13px;font-weight:700}
+.page-exit-btn:hover{background:var(--tint);color:var(--primary);border-color:var(--primary)}
+@media(max-width:580px){.page-exit-bar{margin-bottom:10px}.page-exit-btn{min-height:34px;padding:6px 12px}}
+
   </style>
 <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 </head>
@@ -394,7 +401,6 @@ html[data-theme=dark] .filters{background:var(--surface-1)}
       <button class="iconbtn" id="topChatBtn" aria-label="Chat">💬</button>
       <button class="iconbtn" id="bellBtn" aria-label="Alerts">🔔<span class="bn" id="bellN"></span></button>
       <button class="iconbtn" id="topAccountBtn" aria-label="Account">👤</button>
-      <button class="secondary small" id="topSignOutBtn" aria-label="Sign out" title="Sign out">⏻ Sign out</button>
     </div>
   </header>
 
@@ -734,7 +740,6 @@ html[data-theme=dark] .filters{background:var(--surface-1)}
         <div class="section-head"><div><h2>🛡️ Approve Shops &amp; App Stats</h2><div class="muted">Check new shop requests and see overall platform metrics.</div></div></div>
         <div class="metricgrid" id="adminBiMetrics"></div>
         <div class="panel" id="adminCategoryChart"></div>
-        <div class="panel" id="adminCatalog"></div>
         <div id="adminShopList"></div>
       </section>
 
@@ -976,7 +981,70 @@ html[data-theme=dark] .filters{background:var(--surface-1)}
       }
 
       let db = loadStore();
-      const saveDB = () => { try { localStorage.setItem(STORE_KEY, JSON.stringify(db)); } catch {} };
+
+      // Shared product database. Deploy worker.js and schema.sql using the
+      // setup instructions supplied with this file, then keep this URL.
+      const SMARTBUY_API = 'https://smart-buy.tanavrao9.workers.dev';
+      let lastProductsJSON = JSON.stringify(db.products);
+      let productSyncBusy = false;
+      let productSyncTimer = null;
+      const productsJSON = () => JSON.stringify(db.products);
+
+      async function pushProductsToServer() {
+        if (productSyncBusy) return;
+        productSyncBusy = true;
+        const snapshot = productsJSON();
+        try {
+          const response = await fetch(`${SMARTBUY_API}/api/products`, {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ products: JSON.parse(snapshot) })
+          });
+          if (!response.ok) throw new Error(`Server returned ${response.status}`);
+          lastProductsJSON = snapshot;
+        } catch (error) {
+          console.warn('SmartBuy product sync failed:', error);
+          toast('Could not sync products. Check the Cloudflare Worker setup and internet.');
+        } finally { productSyncBusy = false; }
+      }
+
+      async function pullProductsFromServer() {
+        if (productSyncBusy) return;
+        const localAtStart = productsJSON();
+        try {
+          const response = await fetch(`${SMARTBUY_API}/api/products`, { cache: 'no-store' });
+          if (!response.ok) throw new Error(`Server returned ${response.status}`);
+          const data = await response.json();
+          const remote = Array.isArray(data.products) ? data.products : [];
+          const localChanged = productsJSON() !== lastProductsJSON;
+          if (remote.length) {
+            // Do not replace edits made locally while the request was in flight.
+            if (!localChanged && productsJSON() === localAtStart && JSON.stringify(remote) !== localAtStart) {
+              db.products = remote;
+              lastProductsJSON = productsJSON();
+              try { localStorage.setItem(STORE_KEY, JSON.stringify(db)); } catch {}
+              renderActivePage();
+            } else if (localChanged) {
+              await pushProductsToServer();
+            }
+          } else if (!remote.length && !localChanged) {
+            // First device initializes the shared database with demo products.
+            await pushProductsToServer();
+          }
+        } catch (error) {
+          console.warn('SmartBuy could not read shared products:', error);
+        }
+      }
+
+      function initProductSync() {
+        pullProductsFromServer();
+        if (productSyncTimer) clearInterval(productSyncTimer);
+        productSyncTimer = setInterval(pullProductsFromServer, 6000);
+      }
+
+      const saveDB = () => {
+        try { localStorage.setItem(STORE_KEY, JSON.stringify(db)); } catch {}
+        if (productsJSON() !== lastProductsJSON) pushProductsToServer();
+      };
 
       const runtime = {
         activePage: 'home', bagTab: 'cart', compareIds: [], currentProduct: null, reserveContext: null,
@@ -2078,86 +2146,6 @@ html[data-theme=dark] .filters{background:var(--surface-1)}
         };
       }
 
-      function openAdminProductModal(editId) {
-        const p = editId ? db.products.find((x) => x.id === editId) : null;
-        const shops = db.shops.filter((s) => s.verified);
-        if (!shops.length) return toast('Approve at least one shop first.');
-        const cats = ['Mobile', 'Laptop', 'Audio', 'Appliance', 'Accessory', 'Clothing', 'Daily Essentials'];
-        const v = (k, d = '') => esc(p && p[k] != null ? p[k] : d);
-        const photo = p ? (p.image || CAT_IMG[p.category] || '') : '';
-        openModal(p ? `Edit ${p.name}` : 'Add New Item', `
-          <div class="formgrid">
-            <div class="field"><label for="apShop">Shop</label><select id="apShop">${shops.map((s) => `<option>${esc(s.name)}</option>`).join('')}</select></div>
-            <div class="field"><label for="apCat">Category</label><select id="apCat">${cats.map((c) => `<option>${c}</option>`).join('')}</select></div>
-            <div class="field full"><label for="apName">Item name</label><input id="apName" value="${v('name')}"></div>
-            <div class="field"><label for="apBrand">Brand</label><input id="apBrand" value="${v('brand')}"></div>
-            <div class="field"><label for="apEmoji">Emoji icon (fallback)</label><input id="apEmoji" value="${v('emoji', '📦')}"></div>
-            <div class="field"><label for="apPrice">Selling price (₹)</label><input id="apPrice" type="number" min="1" value="${v('price')}"></div>
-            <div class="field"><label for="apOld">MRP / old price (₹)</label><input id="apOld" type="number" min="1" value="${v('old_price')}"></div>
-            <div class="field"><label for="apCost">Cost price (₹)</label><input id="apCost" type="number" min="1" value="${v('cost_price')}"></div>
-            <div class="field"><label for="apStock">Stock</label><input id="apStock" type="number" min="0" value="${v('stock', 5)}"></div>
-            <div class="field"><label for="apGst">GST rate</label><select id="apGst"><option value="5">5%</option><option value="12">12%</option><option value="18">18%</option><option value="28">28%</option></select></div>
-            <div class="field"><label for="apBarcode">Barcode (optional)</label><input id="apBarcode" value="${v('barcode')}"></div>
-            <div class="field full"><label for="apSpec">Highlights (e.g. 50MP • 5G • 5000mAh)</label><input id="apSpec" value="${v('specPill')}"></div>
-            <div class="field full"><label for="apDesc">Description</label><textarea id="apDesc" rows="2">${v('description')}</textarea></div>
-            <div class="field full"><label for="apVariants">Options / sizes (comma separated, optional)</label><input id="apVariants" placeholder="128GB Black, 256GB Blue" value="${esc((p?.variants || []).join(', '))}"></div>
-            <div class="field"><label for="apOnName">Compare with online store</label><input id="apOnName" placeholder="Amazon / Flipkart" value="${p && p.online_name !== 'Not listed' ? v('online_name') : ''}"></div>
-            <div class="field"><label for="apOnPrice">Online price (₹)</label><input id="apOnPrice" type="number" min="1" value="${p && p.online_name !== 'Not listed' ? v('online_price') : ''}"></div>
-            <div class="field full"><label for="apImg">Product photo</label><input id="apImg" type="file" accept="image/*">
-              <img id="apPrev" alt="Preview" src="${esc(photo)}" style="margin-top:8px;max-height:110px;max-width:100%;border-radius:10px;object-fit:contain;${photo ? '' : 'display:none'}"></div>
-            <label class="row tiny full" style="gap:6px"><input type="checkbox" id="apBoost" style="width:auto" ${p?.boosted ? 'checked' : ''}> 🔥 Show as Flash Deal on Home</label>
-          </div>
-          <div id="apErr" class="tiny" role="alert" style="color:var(--red);margin-top:8px;min-height:16px"></div>
-          <button style="margin-top:8px" id="apSaveBtn">${p ? 'Save changes' : 'Add item'}</button>`);
-        if (p) { $('apShop').value = p.shop_name; $('apCat').value = p.category; $('apGst').value = String(p.gstRate || 18); }
-        else $('apGst').value = '18';
-        pendingImg = null;
-        $('apImg').onchange = async (e) => {
-          pendingImg = await shrinkImage(e.target.files[0]);
-          if (pendingImg) { $('apPrev').src = pendingImg; $('apPrev').style.display = ''; }
-          else toast('Could not read that image.');
-        };
-        $('apSaveBtn').onclick = () => {
-          const err = (m) => { $('apErr').textContent = m; };
-          const name = $('apName').value.trim(), price = Number($('apPrice').value);
-          if (name.length < 2) return err('Enter the item name.');
-          if (!(price > 0)) return err('Enter a valid selling price.');
-          const num = (id, d) => { const n = Number($(id).value); return n > 0 ? n : d; };
-          const shopName = $('apShop').value, shop = db.shops.find((s) => s.name === shopName);
-          const stock = Math.max(0, Math.floor(Number($('apStock').value) || 0));
-          const onName = $('apOnName').value.trim() || 'Not listed';
-          const variants = $('apVariants').value.split(',').map((s) => s.trim()).filter(Boolean);
-          const fields = {
-            name, brand: $('apBrand').value.trim() || 'Local', category: $('apCat').value,
-            emoji: $('apEmoji').value.trim() || '📦', specPill: $('apSpec').value.trim(),
-            description: $('apDesc').value.trim() || 'Added by admin.',
-            price, old_price: num('apOld', price), cost_price: num('apCost', Math.round(price * 0.85)),
-            stock, gstRate: Number($('apGst').value) || 18, barcode: $('apBarcode').value.trim(),
-            online_name: onName, online_price: onName === 'Not listed' ? price : num('apOnPrice', price),
-            boosted: $('apBoost').checked, shop_name: shopName, distance: shop?.distance || 1.5
-          };
-          if (variants.length) fields.variants = variants;
-          if (pendingImg) fields.image = pendingImg;
-          if (p) {
-            const oldS = p.stock;
-            Object.assign(p, fields);
-            if (!variants.length) delete p.variants;
-            p.updated_at = 'Checked today'; p.last_confirmed_at = Date.now();
-            if (stock !== oldS) logStock(p.shop_name, p.name, stock - oldS, stock, 'Edited by admin');
-            if (oldS === 0 && stock > 0 && db.watches.includes(p.id)) addNotif('customer', '', `Back in stock: ${p.name}!`, { page: 'product', id: p.id });
-          } else {
-            db.products.push({
-              id: Math.max(0, ...db.products.map((x) => x.id)) + 1, rating: 4.5, reviews_count: 1, cam: null, bat: null,
-              updated_at: 'Checked today', last_confirmed_at: Date.now(), image: '', ...fields
-            });
-            logStock(shopName, name, +stock, stock, 'Added by admin');
-            addNotif('customer', '', `🆕 New arrival: ${name} at ${shopName}`);
-          }
-          pendingImg = null; saveDB(); closeModal(); renderActivePage();
-          toast(p ? 'Item updated!' : 'Item added — buyers can see it now!');
-        };
-      }
-
       function renderAdminPanel() {
         const gmv = db.reservations.filter((r) => !['Cancelled', 'Rejected', 'Expired'].includes(r.status)).reduce((a, r) => a + r.final_price, 0);
         const adRevenue = db.products.filter((p) => p.boosted).length * 99;
@@ -2174,20 +2162,6 @@ html[data-theme=dark] .filters{background:var(--surface-1)}
         $('adminShopList').innerHTML = `
           <div class="panel"><h3>Waiting for Approval (${pending.length})</h3>${pending.map((s) => `<div class="nf"><b>${esc(s.name)}</b> <span class="badge orange">Waiting</span><div class="muted tiny">${esc(s.address)}</div><div class="row" style="margin-top:8px"><button class="small" data-act="kycApprove" data-shop="${esc(s.name)}">✓ Approve Shop</button><button class="small warn" data-act="kycReject" data-shop="${esc(s.name)}">✕ Say No</button></div></div>`).join('') || '<p class="muted">No shops waiting right now.</p>'}</div>
           <div class="panel"><h3>All Shops (${others.length})</h3>${others.map((s) => `<div class="nf row between"><div><b>${esc(s.name)}</b> <span class="badge ${s.verified ? '' : 'red'}">${esc(s.verified ? 'Approved' : 'Blocked')}</span></div>${s.verified ? `<button class="small warn" data-act="kycReject" data-shop="${esc(s.name)}">Block</button>` : `<button class="small" data-act="kycApprove" data-shop="${esc(s.name)}">Approve</button>`}</div>`).join('')}</div>`;
-        $('adminCatalog').innerHTML = `
-          <div class="row between" style="flex-wrap:wrap;margin-bottom:10px">
-            <div><h3 style="margin:0">📦 Product Catalog (${db.products.length})</h3><div class="muted tiny">Items you add here appear instantly for buyers.</div></div>
-            <div class="row" style="gap:8px;flex-wrap:wrap"><button class="secondary" id="adminExportBtn">⬇ Export products.json</button><button id="adminAddProdBtn">＋ Add New Item</button></div>
-          </div>
-          <div style="overflow-x:auto"><table class="table"><thead><tr><th>Item</th><th>Shop</th><th>Price</th><th>Stock</th><th>Actions</th></tr></thead><tbody>
-          ${db.products.map((p) => `<tr>
-            <td><div class="row"><div style="width:44px;height:44px;display:grid;place-items:center;border-radius:8px;overflow:hidden;background:var(--surface-2);font-size:24px;flex:none">${prodImg(p)}</div><div><b>${esc(p.name)}</b><div class="muted tiny">${esc(p.brand)} · ${esc(p.category)}</div></div></div></td>
-            <td>${esc(p.shop_name)}</td><td>${money(p.price)}</td><td>${p.stock}</td>
-            <td><div class="row" style="gap:5px"><button class="small secondary" data-act="adminEditProd" data-id="${p.id}">✏️ Edit</button><button class="small warn" data-act="adminDelProd" data-id="${p.id}">🗑️</button></div></td>
-          </tr>`).join('') || '<tr><td colspan="5" class="muted">No items yet.</td></tr>'}
-          </tbody></table></div>`;
-        $('adminAddProdBtn').onclick = () => openAdminProductModal();
-        $('adminExportBtn').onclick = exportCatalog;
         Motion.animateCounters('#page-admin');
       }
 
@@ -2528,19 +2502,6 @@ html[data-theme=dark] .filters{background:var(--surface-1)}
           logStock(p.shop_name, p.name, -p.stock, 0, 'Removed item');
           saveDB(); renderActivePage(); toast('Removed!');
         }
-        else if (act === 'adminEditProd') openAdminProductModal(numId);
-        else if (act === 'adminDelProd') {
-          const p = db.products.find((x) => x.id === numId);
-          if (!p || !confirm(`Delete "${p.name}" from the catalog?`)) return;
-          db.products = db.products.filter((x) => x.id !== numId);
-          db.cart = db.cart.filter((c) => c.productId !== numId);
-          db.wishlist = db.wishlist.filter((w) => w.id !== numId);
-          db.shoppingList = db.shoppingList.filter((x) => x !== numId);
-          db.recent = db.recent.filter((x) => x !== numId);
-          runtime.compareIds = runtime.compareIds.filter((x) => x !== numId);
-          logStock(p.shop_name, p.name, -p.stock, 0, 'Removed by admin');
-          saveDB(); renderActivePage(); toast('Item deleted.');
-        }
         else if (act === 'delAddr') { db.addresses = db.addresses.filter((a) => a.id !== numId); saveDB(); renderActivePage(); }
         else if (act === 'kycApprove' || act === 'kycReject') {
           const s = db.shops.find((x) => x.name === shop); if (!s) return;
@@ -2670,13 +2631,6 @@ html[data-theme=dark] .filters{background:var(--surface-1)}
       $('topCartBtn').onclick = () => openBagTab('cart');
       $('topChatBtn').onclick = () => showPage('chat');
       $('topAccountBtn').onclick = () => showPage('account');
-      $('topSignOutBtn').onclick = () => {
-        if (!confirm('Sign out of SmartBuy?')) return;
-        closeModal();
-        db.user = null; saveDB();
-        runtime.activePage = 'home';
-        lgReset(); syncAuthGate(); toast('Signed out.');
-      };
       $('bellBtn').onclick = () => {
         const unread = db.notifications.filter((n) => !n.is_read &&
           n.target_role === myRole() &&
@@ -2690,83 +2644,43 @@ html[data-theme=dark] .filters{background:var(--surface-1)}
         saveDB();
         renderBadges();
       };
-      // ===== Step 2: shared catalog (products.json) =====
-      const crcTable = (() => { const t = []; for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
-      const crc32 = (u8) => { let c = 0xFFFFFFFF; for (let i = 0; i < u8.length; i++) c = crcTable[(c ^ u8[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
-
-      // Minimal ZIP writer (store method, no compression) so no library is needed
-      function makeZip(files) {
-        const enc = new TextEncoder(), parts = [], central = [];
-        let offset = 0;
-        for (const f of files) {
-          const nameB = enc.encode(f.name), crc = crc32(f.data), size = f.data.length;
-          const lh = new DataView(new ArrayBuffer(30));
-          lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true);
-          lh.setUint16(12, 0x21, true); lh.setUint32(14, crc, true); lh.setUint32(18, size, true);
-          lh.setUint32(22, size, true); lh.setUint16(26, nameB.length, true);
-          parts.push(new Uint8Array(lh.buffer), nameB, f.data);
-          const ch = new DataView(new ArrayBuffer(46));
-          ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(8, 0x0800, true);
-          ch.setUint16(14, 0x21, true); ch.setUint32(16, crc, true); ch.setUint32(20, size, true);
-          ch.setUint32(24, size, true); ch.setUint16(28, nameB.length, true); ch.setUint32(42, offset, true);
-          central.push(new Uint8Array(ch.buffer), nameB);
-          offset += 30 + nameB.length + size;
-        }
-        const cdSize = central.reduce((a, b) => a + b.length, 0);
-        const end = new DataView(new ArrayBuffer(22));
-        end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
-        end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
-        return new Blob([...parts, ...central, new Uint8Array(end.buffer)], { type: 'application/zip' });
-      }
-
-      function exportCatalog() {
-        const files = [];
-        const products = db.products.map((p) => {
-          const q = { ...p };
-          if (typeof q.image === 'string' && q.image.startsWith('data:')) {
-            const slug = String(p.name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'item';
-            const path = `images/products/${p.id}-${slug}.jpg`;
-            const bin = atob(q.image.split(',')[1] || '');
-            files.push({ name: path, data: Uint8Array.from(bin, (c) => c.charCodeAt(0)) });
-            q.image = path;
-          }
-          return q;
-        });
-        const version = Date.now();
-        const catalog = { version, updated: new Date().toISOString(), shops: db.shops, coupons: db.coupons, products };
-        files.unshift({ name: 'products.json', data: new TextEncoder().encode(JSON.stringify(catalog, null, 2)) });
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(makeZip(files));
-        a.download = 'smartbuy-catalog.zip';
-        a.click();
-        db.catalogVersion = version; saveDB();
-        toast(`Exported products.json + ${files.length - 1} photo(s). Unzip and upload to GitHub.`);
-      }
-
-      // On every page load: use products.json as the catalog when it has a newer version
-      async function loadCatalog() {
-        try {
-          const r = await fetch('products.json?_=' + Date.now(), { cache: 'no-store' });
-          if (!r.ok) return;
-          const cat = await r.json();
-          if (!cat || !Array.isArray(cat.products) || !cat.products.length) return;
-          if (db.catalogVersion === cat.version) return;
-          db.products = cat.products;
-          if (Array.isArray(cat.shops) && cat.shops.length) db.shops = cat.shops;
-          if (Array.isArray(cat.coupons)) db.coupons = cat.coupons;
-          db.catalogVersion = cat.version;
-          saveDB(); renderActivePage();
-        } catch {}
-      }
-      loadCatalog();
-
       $('modalCloseBtn').onclick = closeModal;
       $('modalBack').addEventListener('click', (e) => {
         if (e.target === $('modalBack')) closeModal();
       });
 
+      // Add a consistent Exit control to every app page.
+      // Inner pages return to the user's role dashboard; dashboard Exit signs out.
+      const roleHomePage = () => ({ customer: 'home', shop: 'seller', admin: 'admin' }[myRole()] || 'home');
+      document.querySelectorAll('.page').forEach((page) => {
+        if (page.querySelector('.page-exit-bar')) return;
+        const bar = document.createElement('div');
+        bar.className = 'page-exit-bar';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'page-exit-btn';
+        btn.textContent = '↩ Exit';
+        btn.setAttribute('aria-label', 'Exit this page');
+        btn.addEventListener('click', () => {
+          const home = roleHomePage();
+          if (page.id === 'page-' + home) {
+            if (!confirm('Exit SmartBuy and sign out?')) return;
+            db.user = null;
+            saveDB();
+            lgReset();
+            syncAuthGate();
+            toast('Signed out.');
+          } else {
+            showPage(home);
+          }
+        });
+        bar.appendChild(btn);
+        page.insertBefore(bar, page.firstChild);
+      });
+
       syncAuthGate();
       renderBadges();
+      initProductSync();
     })();
   </script>
 </body>
